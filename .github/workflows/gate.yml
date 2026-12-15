@@ -70,3 +70,17 @@ jobs:
         with:
           name: gate-reports
           path: reports/
+
+  # The check to require in branch protection. A skipped gate (no runner
+  # configured, or a fork) must not look like a pass: fail closed.
+  admission:
+    if: always() && github.event_name == 'pull_request'
+    needs: gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a successful gate run
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+        run: |
+          echo "gate result: $GATE_RESULT"
+          test "$GATE_RESULT" = "success"

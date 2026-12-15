@@ -119,12 +119,13 @@ Use it in CI with the workflow below, or directly: `uv run python -m gatekeeper.
 | `unit` | hosted (`ubuntu-latest`) | `make test`, no `sbx` needed |
 | `demo` | self-hosted, label `sbx` | `make demo`: the three candidates must get their expected verdicts (self-test of the gate) |
 | `gate` | self-hosted, label `sbx` | on a pull request, audits each Skill changed under `SKILLS_ROOT` (default `skills/`), uploads the reports, fails on any `FAIL` or `INCONCLUSIVE` |
+| `admission` | hosted | the check to **require in branch protection**. It succeeds only if `gate` succeeded. A skipped `gate` (no runner configured, fork PR) counts as a failure, because GitHub treats a skipped required check as passing |
 
 [`scripts/changed_skills.sh`](scripts/changed_skills.sh) lists changed Skill folders (`<root>/<name>`, one per Skill). A changed folder without `SKILL.md` is still listed, so the gate rejects it rather than letting it through.
 
 Runner prerequisites: virtualization, `sbx` installed and signed in, `sbx policy init deny-all`. `demo` and `gate` run only when the repository variable `SBX_RUNNER=true` is set, and only for pull requests from the same repository: a fork must not choose what runs on a self-hosted runner. Candidate code never runs on the runner itself, only inside the disposable microVM.
 
-This workflow is the **entry check**. It is not a registry: making the catalog accept only Skills whose content hash has a `PASS` report is a separate step (see Future work). The `gate` and `demo` jobs have not been run on a real self-hosted runner yet; `unit` and the changed-Skill detection were checked locally.
+This workflow is the **entry check**. To make it binding, require the `admission` check in branch protection (or a ruleset) on the catalog repository: the pull request can then merge only if every changed Skill got a `PASS`. Branch protection on a private repository needs a paid GitHub plan, and is not configured on this demo repository. It is still not a registry: making the catalog accept only Skills whose content hash has a `PASS` report is a separate step (see Future work). The `gate` and `demo` jobs have not been run on a real self-hosted runner yet; `unit` ran on GitHub, and the changed-Skill detection was checked locally.
 
 ## What I measured with `sbx` 0.56 (facts that shaped the design)
 
