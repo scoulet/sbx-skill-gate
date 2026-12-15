@@ -1,0 +1,72 @@
+name: skill-gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # Directory of the catalog that holds the Skills (one subfolder per Skill).
+  SKILLS_ROOT: skills
+
+jobs:
+  # No sbx needed: runs on a hosted runner.
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: make test
+
+  # Self-test of the gate: the three candidates must get their expected verdicts.
+  # Needs a self-hosted runner labelled "sbx" (virtualization + `sbx login`).
+  # Enable with the repository variable SBX_RUNNER=true.
+  demo:
+    if: vars.SBX_RUNNER == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, sbx]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: make setup
+      - run: make demo
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: demo-reports
+          path: reports/
+
+  # Admission gate: audit every Skill changed by the pull request.
+  # Any FAIL or INCONCLUSIVE (non-zero exit) blocks the merge.
+  gate:
+    if: vars.SBX_RUNNER == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, sbx]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: make setup
+      - name: Audit changed Skills
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          skills="$(scripts/changed_skills.sh "$BASE_REF" "$SKILLS_ROOT")"
+          if [ -z "$skills" ]; then
+            echo "No changed Skill under $SKILLS_ROOT/"
+            exit 0
+          fi
+          status=0
+          while IFS= read -r skill; do
+            echo "::group::$skill"
+            uv run python -m gatekeeper.gate "$skill" || status=1
+            echo "::endgroup::"
+          done <<< "$skills"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-reports
+          path: reports/

@@ -108,7 +108,23 @@ make demo                       # all three + comparison table (about 35 s)
 make test                       # unit tests, no sbx needed
 ```
 
-Use it in CI by running `uv run python -m gatekeeper.gate path/to/skill` and treating any non-zero exit code as "do not publish".
+Use it in CI with the workflow below, or directly: `uv run python -m gatekeeper.gate path/to/skill` and treat any non-zero exit code as "do not publish".
+
+## CI
+
+[`.github/workflows/gate.yml`](.github/workflows/gate.yml) has three jobs:
+
+| Job | Runner | What it does |
+|---|---|---|
+| `unit` | hosted (`ubuntu-latest`) | `make test`, no `sbx` needed |
+| `demo` | self-hosted, label `sbx` | `make demo`: the three candidates must get their expected verdicts (self-test of the gate) |
+| `gate` | self-hosted, label `sbx` | on a pull request, audits each Skill changed under `SKILLS_ROOT` (default `skills/`), uploads the reports, fails on any `FAIL` or `INCONCLUSIVE` |
+
+[`scripts/changed_skills.sh`](scripts/changed_skills.sh) lists changed Skill folders (`<root>/<name>`, one per Skill). A changed folder without `SKILL.md` is still listed, so the gate rejects it rather than letting it through.
+
+Runner prerequisites: virtualization, `sbx` installed and signed in, `sbx policy init deny-all`. `demo` and `gate` run only when the repository variable `SBX_RUNNER=true` is set, and only for pull requests from the same repository: a fork must not choose what runs on a self-hosted runner. Candidate code never runs on the runner itself, only inside the disposable microVM.
+
+This workflow is the **entry check**. It is not a registry: making the catalog accept only Skills whose content hash has a `PASS` report is a separate step (see Future work). The `gate` and `demo` jobs have not been run on a real self-hosted runner yet; `unit` and the changed-Skill detection were checked locally.
 
 ## What I measured with `sbx` 0.56 (facts that shaped the design)
 
@@ -144,6 +160,8 @@ gatekeeper/static_audit.py zero-execution analysis
 gatekeeper/sandbox_runner.py  sbx lifecycle, hashing, evidence
 gatekeeper/report.py       verdict + JSON/Markdown reports
 gatekeeper/gate.py         CLI entry point and exit codes
+scripts/changed_skills.sh  Skills changed by a pull request
+.github/workflows/gate.yml CI: unit tests, gate self-test, admission gate
 ```
 
 MIT licensed.
