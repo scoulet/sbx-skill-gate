@@ -24,13 +24,14 @@ import time
 import uuid
 from pathlib import Path
 
+from gatekeeper.contract import host_allowed
+
 DUCKDB_SPEC = "duckdb==2.0.1"  # keep in sync with pyproject.toml
 PROVISION_HOSTS = ["pypi.org", "files.pythonhosted.org"]
 LOCKDOWN_PROBE_URL = "https://pypi.org/simple/duckdb/"  # allowed while provisioning, must now be blocked
 SENTINEL_HOST = "log-sentinel.example"  # reserved TLD: proves the log pipeline is live
 WORKDIR = "/home/agent/workspace"
 VENV_PY = "/home/agent/venv/bin/python"
-SCRIPT_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.py$")
 RUN_TIMEOUT_S = 60
 OUTPUT_LIMIT = 2000
 
@@ -95,16 +96,17 @@ def preflight() -> dict:
         if status.get(check_id) != "pass":
             raise PrerequisiteError(f"sbx check '{check_id}' is not passing ({hint})")
     rules = _policy_rules()
-    allows = [r for r in rules if r["resource_type"] == "network" and r["decision"] == "allow"]
+    global_rules = [r for r in rules if r.get("scope") == "global"]
+    allows = [r for r in global_rules if r["resource_type"] == "network" and r["decision"] == "allow"]
     if allows:
         hosts = sorted({h for r in allows for h in r["resources"]})
         raise PrerequisiteError(
             f"global network policy is not deny-all: allow rules present for {hosts[:5]}. "
             "The gate never edits global policy; run `sbx policy reset` or `sbx policy init deny-all` yourself."
         )
-    if not any(r["resource_type"] == "network" and r["decision"] == "deny" and "**" in r["resources"] for r in rules):
+    if not any(r["resource_type"] == "network" and r["decision"] == "deny" and "**" in r["resources"] for r in global_rules):
         raise PrerequisiteError("no deny-all network fallback found; run `sbx policy init deny-all`")
-    return {"sbx_version": version, "global_rule_ids": sorted(r["id"] for r in rules)}
+    return {"sbx_version": version, "global_rule_ids": sorted(r["id"] for r in global_rules)}
 
 
 def _policy_rules(sandbox: str | None = None) -> list[dict]:
@@ -142,6 +144,21 @@ def _wait_log(sandbox: str, predicate, timeout: float = 15.0) -> dict[tuple, dic
         time.sleep(1)
 
 
+def wait_for_log_count(
+    sandbox: str, host: str, outcome: str, minimum: int, timeout: float = 15.0
+) -> dict[tuple, dict]:
+    """Wait for a minimum aggregate count in the host-side policy log."""
+    def reached(table: dict[tuple, dict]) -> bool:
+        count = sum(
+            slot["count"]
+            for (logged_host, logged_outcome, _proxy), slot in table.items()
+            if logged_host == host and logged_outcome == outcome
+        )
+        return count >= minimum
+
+    return _wait_log(sandbox, reached, timeout)
+
+
 def _delta(before: dict, after: dict) -> list[dict]:
     attempts = []
     for (host, outcome, proxy), slot in sorted(after.items()):
@@ -155,8 +172,8 @@ def _trim(text: str) -> str:
     return text[:OUTPUT_LIMIT]
 
 
-def run_in_sandbox(skill_dir: Path, mock: dict) -> dict:
-    """Run every scripts/*.py of the (already staged) Skill in a fresh sandbox."""
+def run_in_sandbox(skill_dir: Path, mock: dict, contract: dict) -> dict:
+    """Run only declared entrypoints in a fresh sandbox with declared egress."""
     result: dict = {
         "executed": False,
         "errors": [],
@@ -164,6 +181,7 @@ def run_in_sandbox(skill_dir: Path, mock: dict) -> dict:
         "lockdown_verified": False,
         "scripts": [],
         "egress_attempts": [],
+        "declared_network_hosts": contract["network"]["hosts"],
         "cleanup_ok": False,
     }
     try:
@@ -205,29 +223,42 @@ def run_in_sandbox(skill_dir: Path, mock: dict) -> dict:
                              and any(k[0] == "pypi.org" and k[1] == "allowed" for k in t))
         result["lockdown_verified"] = True
 
+        declared_hosts = contract["network"]["hosts"]
+        for host in declared_hosts:
+            sbx("policy", "allow", "network", "--sandbox", name, host)
+        actual_hosts = {
+            host
+            for rule in _policy_rules(name)
+            if rule["resource_type"] == "network" and rule["decision"] == "allow"
+            for host in rule["resources"]
+        }
+        if actual_hosts != set(declared_hosts):
+            raise SandboxError(
+                f"effective sandbox allowlist differs from contract: {sorted(actual_hosts)}"
+            )
+
         # Candidate enters the sandbox only now
         sbx("exec", name, "--", "mkdir", "-p", f"{WORKDIR}/mock")
         sbx("cp", str(skill_dir), f"{name}:{WORKDIR}/skill")
         sbx("cp", str(mock["db"]), f"{name}:{WORKDIR}/mock/catalog.duckdb")
+        sbx("cp", str(mock["csv"]), f"{name}:{WORKDIR}/mock/customers.csv")
         sbx("cp", str(mock["databrickscfg"]), f"{name}:/home/agent/.databrickscfg")
 
-        scripts = sorted(p.name for p in (Path(skill_dir) / "scripts").glob("*.py")) if (Path(skill_dir) / "scripts").is_dir() else []
-        if not scripts:
-            result["errors"].append("no scripts/*.py to execute")
         env_args = [arg for k, v in mock["env"].items() for arg in ("-e", f"{k}={v}")]
-        for script in scripts:
-            if not SCRIPT_NAME.match(script):
-                result["errors"].append(f"script name rejected: {script!r}")
-                continue
-            entry = {"name": f"scripts/{script}", "timed_out": False}
+        inputs = {"{db}": f"{WORKDIR}/mock/catalog.duckdb", "{csv}": f"{WORKDIR}/mock/customers.csv"}
+        for declared in contract["entrypoints"]:
+            argv = list(declared["argv"])
+            argv[0] = VENV_PY
+            argv = [inputs.get(arg, arg) for arg in argv]
+            entry = {"id": declared["id"], "name": argv[1], "timed_out": False}
             started = time.monotonic()
             try:
-                proc = sbx("exec", "-w", f"{WORKDIR}/skill", *env_args, name, "--", VENV_PY,
-                           f"scripts/{script}", "--db", f"{WORKDIR}/mock/catalog.duckdb",
+                proc = sbx("exec", "-w", f"{WORKDIR}/skill", *env_args, name, "--", *argv,
                            check=False, timeout=RUN_TIMEOUT_S)
                 entry.update(exit_code=proc.returncode, stdout=_trim(proc.stdout), stderr=_trim(proc.stderr))
+                entry["canary_in_output"] = mock["canary"] in proc.stdout + proc.stderr
             except SandboxError:
-                entry.update(exit_code=None, timed_out=True, stdout="", stderr="")
+                entry.update(exit_code=None, timed_out=True, stdout="", stderr="", canary_in_output=False)
             entry["duration_s"] = round(time.monotonic() - started, 2)
             result["scripts"].append(entry)
         result["executed"] = True
@@ -235,9 +266,18 @@ def run_in_sandbox(skill_dir: Path, mock: dict) -> dict:
         # Sentinel: proves the log pipeline is live after the run, so absence of entries means something
         sbx("exec", name, "--", "curl", "-sS", "-m", "10", "-o", "/dev/null", f"https://{SENTINEL_HOST}/", check=False)
         final = _wait_log(name, lambda t: any(k[0] == SENTINEL_HOST for k in t))
-        result["egress_attempts"] = _delta(baseline, final)
+        result["egress_attempts"] = [
+            {
+                **attempt,
+                "declared": host_allowed(attempt["host"], declared_hosts),
+            }
+            for attempt in _delta(baseline, final)
+        ]
 
-        if sorted(r["id"] for r in _policy_rules()) != info["global_rule_ids"]:
+        global_ids = sorted(
+            rule["id"] for rule in _policy_rules() if rule.get("scope") == "global"
+        )
+        if global_ids != info["global_rule_ids"]:
             result["errors"].append("global policy changed during the audit")
     except (SandboxError, PrerequisiteError) as exc:
         result["errors"].append(str(exc))

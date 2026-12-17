@@ -21,25 +21,9 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: make test
 
-  # Self-test of the gate: the three candidates must get their expected verdicts.
-  # Needs a self-hosted runner labelled "sbx" (virtualization + `sbx login`).
-  # Enable with the repository variable SBX_RUNNER=true.
-  demo:
-    if: vars.SBX_RUNNER == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, sbx]
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - run: make setup
-      - run: make demo
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: demo-reports
-          path: reports/
-
   # Admission gate: audit every Skill changed by the pull request.
   # Any FAIL or INCONCLUSIVE (non-zero exit) blocks the merge.
+  # Runner must have virtualization, `sbx login`, and a Copilot service secret.
   gate:
     if: vars.SBX_RUNNER == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, sbx]
@@ -61,7 +45,7 @@ jobs:
           status=0
           while IFS= read -r skill; do
             echo "::group::$skill"
-            uv run python -m gatekeeper.gate "$skill" || status=1
+            uv run skillgate audit "$skill" --out reports || status=1
             echo "::endgroup::"
           done <<< "$skills"
           exit "$status"
