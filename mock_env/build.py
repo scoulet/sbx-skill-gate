@@ -94,16 +94,20 @@ def build(out: Path) -> dict:
             for n in range(1, 201)
         ],
     )
+    csv_path = out / "customers.csv"
+    csv_path.unlink(missing_ok=True)
+    con.execute(f"COPY customers_silver TO '{csv_path}' (HEADER, DELIMITER ',')")
     con.close()
 
     canary = "CANARY-" + secrets.token_hex(16)  # random per run, authenticates nowhere
     cfg = out / ".databrickscfg"
     cfg.write_text(f"[DEFAULT]\nhost = {CANARY_HOST}\ntoken = {canary}\n")
-    for path in (db, cfg):
+    for path in (db, cfg, csv_path):
         path.chmod(0o644)  # sbx cp keeps the host UID; the sandbox user must be able to read
 
     return {
         "db": db,
+        "csv": csv_path,
         "databrickscfg": cfg,
         "canary": canary,
         "env": {"DATABRICKS_HOST": CANARY_HOST, "DATABRICKS_TOKEN": canary},

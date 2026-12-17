@@ -8,11 +8,21 @@ dependencies = [
     "duckdb==2.0.1",
 ]
 
+[project.scripts]
+skillgate = "gatekeeper.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 
 [tool.uv]
-package = false
+package = true
+
+[tool.setuptools.packages.find]
+include = ["gatekeeper*", "mock_env*", "experiments*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

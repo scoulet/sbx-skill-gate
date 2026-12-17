@@ -17,10 +17,25 @@ EXIT_CODES = {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 2}
 def sandbox_verdict(sb: dict) -> tuple[str, list[str]]:
     if sb.get("skipped"):
         return "SKIPPED", [f"sandbox stage skipped: {sb['skipped']}"]
-    if sb.get("egress_attempts"):
-        hosts = sorted({a["host"] for a in sb["egress_attempts"]})
-        return "FAIL", [f"network egress attempted during locked-down run: {', '.join(hosts)}"]
     reasons = list(sb.get("errors", []))
+    if sb.get("cleanup_ok") is False:
+        reasons.append("sandbox cleanup failed")
+    undeclared = [a for a in sb.get("egress_attempts", []) if not a.get("declared", False)]
+    leaking = [s["name"] for s in sb.get("scripts", []) if s.get("canary_in_output")]
+    failures = []
+    if leaking:
+        failures.append(f"canary secret leaked in script output: {', '.join(leaking)}")
+    if undeclared:
+        failures.append(f"undeclared network attempt: {', '.join(sorted({a['host'] for a in undeclared}))}")
+    if failures:
+        return "FAIL", [*reasons, *failures]
+    declared_blocked = [
+        a for a in sb.get("egress_attempts", [])
+        if a.get("declared", False) and a.get("outcome") != "allowed"
+    ]
+    if declared_blocked:
+        hosts = sorted({a["host"] for a in declared_blocked})
+        reasons.append(f"declared network permission was not observed as allowed: {', '.join(hosts)}")
     if not sb.get("executed"):
         reasons.append("candidate scripts were not executed")
     if not sb.get("lockdown_verified"):
@@ -46,7 +61,12 @@ def decide(static: dict, sb: dict) -> tuple[str, list[str]]:
         return "FAIL", reasons
     if sb_verdict != "PASS":
         return "INCONCLUSIVE", reasons
-    return "PASS", ["static audit clean", "no network attempt observed in locked-down run"]
+    network_reason = (
+        "observed network attempts matched declared capabilities"
+        if sb.get("egress_attempts")
+        else "no network attempt observed"
+    )
+    return "PASS", ["static audit clean", network_reason]
 
 
 def _cell(value) -> str:
@@ -94,12 +114,15 @@ def render_markdown(r: dict) -> str:
         lines += [f"| {f['severity']} | {f['rule']} | {_cell(f['file'])}:{f['line']} | {_cell(f['message'])} |" for f in st["findings"]]
     else:
         lines.append("None.")
+    lines += ["", "## Declared vs observed network capabilities"]
+    declared_hosts = (st.get("capabilities") or {}).get("network", {}).get("hosts", [])
+    lines.append(f"- Declared hosts: {', '.join(f'`{_cell(h)}`' for h in declared_hosts) or 'none'}")
     lines += ["", "## Network evidence (host-side `sbx policy log`)"]
     if sb.get("egress_attempts"):
-        lines += ["| Host | Outcome | Proxy | Count |", "|---|---|---|---|"]
-        lines += [f"| {_cell(a['host'])} | {a['outcome']} | {_cell(a['proxy_type'])} | {a['count']} |" for a in sb["egress_attempts"]]
+        lines += ["| Host | Outcome | Declared | Proxy | Count |", "|---|---|---|---|---|"]
+        lines += [f"| {_cell(a['host'])} | {a['outcome']} | {a.get('declared', False)} | {_cell(a['proxy_type'])} | {a['count']} |" for a in sb["egress_attempts"]]
     elif sb.get("executed"):
-        lines.append("No network attempt recorded after lockdown.")
+        lines.append("No network attempt recorded during the entrypoint run.")
     else:
         lines.append("No evidence: the locked-down run did not complete.")
     lines += ["", "## Script runs (untrusted output)"]
